@@ -11,7 +11,21 @@ typedef void (*olas_device_fn)(int device_index);
 
 // Build the main window with one pane per language (max 2). Returns 1 on
 // success, 0 on failure. Call before win32_ui_run.
-int  win32_ui_init(const std::vector<std::string> &languages);
+// `languages` are the codes ("en", "es"); `tags` are the language plus model
+// size ("en-med") and are what the pane headers show. `tags` may be empty or
+// shorter than `languages`, in which case the code is used.
+int  win32_ui_init(const std::vector<std::string> &languages,
+                   const std::vector<std::string> &tags);
+
+// Tells the UI which model folder each pane is currently running, so the
+// Options > Pane N model menus show the right ticks. One entry per running
+// pane, in pane order; the folder names come from the catalog. Called once,
+// after win32_ui_init and before win32_ui_run.
+void win32_ui_set_current_models(const std::vector<std::string> &folders);
+
+// True if the user changed a pane's model since start-up, i.e. the setting is
+// saved but not in effect until the next launch.
+int  win32_ui_model_choice_changed(void);
 
 // Populate the device combo using capture_device_count()/capture_device_name()
 // from capture.h. Call after win32_ui_init.

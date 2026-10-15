@@ -19,6 +19,7 @@
 #include <richedit.h>
 #include <dwmapi.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,8 +27,9 @@
 #include <string>
 #include <vector>
 
+#include "model_catalog.h"
+
 #include "win32_ui.h"
-#include "model_choice.h"
 #include "capture.h"
 
 #ifndef DWMWA_CAPTION_COLOR
@@ -57,6 +59,7 @@ enum {
     ID_DECOUPLE  = 102,
     ID_EDIT      = 107,
     ID_COLLAPSE  = 108,
+    ID_EXPAND    = 111,   // brings back the OTHER pane, which is collapsed
     ID_OPTIONS   = 109,
     ID_RESTORE   = 110,
 
@@ -76,8 +79,18 @@ enum {
     IDM_THEME_LIGHT   = 4001,
     IDM_THEME_DARK    = 4002,
     IDM_AUTOSCROLL_ON = 5001,
-    IDM_MODEL_MEDIUM  = 6001,
-    IDM_MODEL_SMALL   = 6002,
+    // The English-model entries are gone: the model per pane is now chosen
+    // from the downloaded models (below), which is a different mechanism and
+    // would have contradicted them.
+    //
+    // Per-pane model picker. Two blocks, one per pane, each large enough for
+    // every model the catalog can supply. Selection is encoded as base+index
+    // into the installed-model list, plus a "None" entry per pane so a pane
+    // can be switched off (single-model mode).
+    IDM_MODEL1_BASE   = 7000,   // IDM_MODEL1_BASE + index, 0..N-1
+    IDM_MODEL1_NONE   = 7999,
+    IDM_MODEL2_BASE   = 8000,
+    IDM_MODEL2_NONE   = 8999,
 };
 
 // ---------------- theme ----------------
@@ -303,9 +316,17 @@ struct Pane {
     int slot = -1;
     bool enabled = true;
     std::string language;
+    // What the header shows: language plus model size ("EN-MED"), so the pane
+    // names the model. Falls back to `language` when no tag was supplied.
+    std::string tag;
     bool collapsed = false;
 
     HWND collapse_btn = nullptr;
+    // Shown only while the OTHER pane is collapsed, in which case this pane is
+    // the only one on screen and carries the control that brings the other
+    // back. Named for what it does rather than which pane it acts on, because
+    // it always acts on the other one.
+    HWND expand_btn   = nullptr;
     HWND container    = nullptr;
     HWND label        = nullptr;
     HWND toggle_btn   = nullptr;
@@ -356,6 +377,23 @@ static Pane *g_collapsed_pane     = nullptr;
 static Pane *g_first_docked_pane  = nullptr;
 static int   g_toolbar_w          = 0;
 
+// Models found on disk, and which one each pane is currently set to.
+//
+// g_current_pick holds the catalog folder name per pane ("english-stream-medium"),
+// or an empty string for "None". It is the identity used to write
+// olas-languages.txt, so the chooser and this menu stay consistent.
+static std::vector<olas::InstalledModel> g_installed;
+static std::vector<std::string>           g_current_pick;
+
+// Set when the user changes a pane's model. The main window watches this and
+// tells the user to restart, since the transcriber is built once at start-up.
+static bool g_model_choice_changed = false;
+
+// Non-zero when this run has a single pane. Set from the pane count before
+// the controls are created, so the ones that need a second pane (collapse,
+// decouple) can be hidden rather than shown dead.
+static int g_single_mode_expected = 0;
+
 static olas_toggle_fn g_on_toggle = nullptr;
 static olas_device_fn g_on_device = nullptr;
 
@@ -370,6 +408,7 @@ static void pane_detach(Pane *p);
 static void pane_reattach(Pane *p);
 static void pane_create_controls(Pane *p, HINSTANCE hInst);
 static void pane_respawn(Pane *p);
+static void pane_sync_label(Pane *p);
 static void apply_zoom_to(int pt);
 static void apply_theme(void);
 static void main_layout(void);
@@ -524,20 +563,49 @@ static void pane_layout(Pane *p) {
     const int bw_dec = D(90);
     const int bw_sm  = D(38);
 
-    int x = r.right - pad - bw_dec;
-    MoveWindow(p->detach_btn,   x, y, bw_dec, bh, TRUE);
-    x -= bw_sm + D(4);
-    MoveWindow(p->collapse_btn, x, y, bw_sm,  bh, TRUE);
-    x -= bw_sm + D(4);
-    MoveWindow(p->toggle_btn,   x, y, bw_sm,  bh, TRUE);
+    // A collapsed pane is never laid out: its container is hidden and moved
+    // off-screen by pane_set_collapsed(), and main_layout() gives its width to
+    // the survivor. There is no strip any more, so nothing to do here.
+    if (p->collapsed) return;
+
+    // Lay the right-hand buttons out from the right edge, but only place the
+    // ones that are actually shown. Positioning a hidden control would
+    // reserve its width and leave a gap in the header, which is what happened
+    // in single-model mode where Collapse and Decouple are hidden and the
+    // label stopped short of the buttons.
+    int x = r.right - pad;
+    if (IsWindowVisible(p->detach_btn)) {
+        x -= bw_dec;
+        MoveWindow(p->detach_btn, x, y, bw_dec, bh, TRUE);
+        x -= D(4);
+    }
+    if (IsWindowVisible(p->collapse_btn)) {
+        x -= bw_sm;
+        MoveWindow(p->collapse_btn, x, y, bw_sm, bh, TRUE);
+        x -= D(4);
+    }
+    if (IsWindowVisible(p->toggle_btn)) {
+        x -= bw_sm;
+        MoveWindow(p->toggle_btn, x, y, bw_sm, bh, TRUE);
+    }
 
     int header_left = pad;
-    if (p == g_first_docked_pane && !p->collapsed)
-        header_left += g_toolbar_w;
+    if (p == g_first_docked_pane) header_left += g_toolbar_w;
+
+    // The expand control (shown only while the other pane is collapsed) sits
+    // right after the language name, so it reads as part of this pane's header
+    // rather than as a stray button. Taking its width off the label keeps the
+    // two from overlapping at narrow sizes.
+    const bool show_expand = p->expand_btn && IsWindowVisible(p->expand_btn);
+    if (show_expand) x -= bw_sm + D(4);
 
     int label_w = x - D(8) - header_left;
     if (label_w < D(20)) label_w = D(20);
     MoveWindow(p->label, header_left, y, label_w, bh, TRUE);
+
+    if (show_expand)
+        MoveWindow(p->expand_btn, header_left + label_w + D(8), y, bw_sm, bh,
+                   TRUE);
 
     MoveWindow(p->edit, pad, h_row,
                r.right - 2 * pad,
@@ -648,8 +716,8 @@ static void pane_apply(Pane *p, const Update &u) {
             for (const auto &line : p->log) {
                 if (line.is_error) {
                     std::wstring w = L"[error] ";
-                    wchar_t *wb = a2w(line.body.c_str());
-                    if (wb) { w += wb; free(wb); }
+                    wchar_t *werr = a2w(line.body.c_str());
+                    if (werr) { w += werr; free(werr); }
                     w += L"\n";
                     re_insert(p->edit, w.c_str(), false, true);
                 } else {
@@ -657,8 +725,8 @@ static void pane_apply(Pane *p, const Update &u) {
                         wchar_t *wp = a2w(line.prefix.c_str());
                         if (wp) { re_insert(p->edit, wp, true, false); free(wp); }
                     }
-                    wchar_t *wb = a2w(line.body.c_str());
-                    if (wb) { re_insert(p->edit, wb, false, false); free(wb); }
+                    wchar_t *wbody = a2w(line.body.c_str());
+                    if (wbody) { re_insert(p->edit, wbody, false, false); free(wbody); }
                     re_insert(p->edit, L"\n", false, false);
                 }
             }
@@ -675,19 +743,68 @@ static void pane_apply(Pane *p, const Update &u) {
 
 // ---------------- collapse ----------------
 
+// Collapse or restore a pane.
+//
+// A collapsed pane takes up NO space. It used to keep a 120px column beside
+// the survivor, which is the strip of empty background with a language name
+// in it that showed up on the right-hand side of the window. Instead the pane
+// is hidden entirely, and the control that brings it back moves onto the
+// surviving pane's header, so the survivor gets the full width.
+//
+// This also enforces the one-at-a-time rule visibly. Previously collapsing the
+// second pane silently uncollapsed the first, so the two could not both be
+// away, but which one was away was easy to lose track of. Now there is only
+// ever one expand control and it belongs to the pane that is still on screen.
 static void pane_set_collapsed(Pane *p, bool collapsed) {
     if (!p) return;
+
+    // Only one pane can be collapsed: restoring this one clears any other.
     if (collapsed && g_collapsed_pane && g_collapsed_pane != p)
         pane_set_collapsed(g_collapsed_pane, false);
 
     p->collapsed     = collapsed;
     g_collapsed_pane = collapsed ? p : nullptr;
 
+    // The whole container goes, not just its contents: that is what removes
+    // the column rather than merely emptying it.
+    if (p->container) ShowWindow(p->container, collapsed ? SW_HIDE : SW_SHOW);
+
+    // In single-model mode there is nothing to collapse against, and the
+    // controls are hidden anyway; nothing to do.
+    if (g_panes.size() < 2) {
+        main_layout();
+        return;
+    }
+
+    // Put the expand affordance on whichever pane is still visible. If both
+    // somehow ended up visible (no pane collapsed), hide it everywhere.
+    Pane *survivor = nullptr;
+    for (auto &pp : g_panes) {
+        if (pp.get() == p) continue;
+        survivor = pp.get();
+        break;
+    }
+    if (survivor && survivor->expand_btn)
+        ShowWindow(survivor->expand_btn,
+                   collapsed ? SW_SHOW : SW_HIDE);
+
+    // While a pane is away, the survivor's own Collapse control is disabled.
+    //
+    // Clicking it would otherwise uncollapse the hidden pane and collapse the
+    // visible one, i.e. the two would swap places from a button that was
+    // labelled with the opposite of what happened. The only sensible actions
+    // on the survivor are Expand (bring the other one back) and Decouple, so
+    // Collapse is greyed until both panes are on screen again.
+    if (survivor && survivor->collapse_btn)
+        EnableWindow(survivor->collapse_btn, collapsed ? FALSE : TRUE);
+
+    // The collapsed pane's own controls are irrelevant while it is away, so
+    // its Collapse button is hidden; restoring shows it again. Reached only
+    // with two panes (single-model returns above), so showing it on restore
+    // cannot un-hide a button that single-model mode meant to keep hidden.
     if (p->collapse_btn)
-        button_set_text(p->collapse_btn, collapsed ? L"\u25B8" : L"\u25BE");
-    ShowWindow(p->edit,       collapsed ? SW_HIDE : SW_SHOW);
-    ShowWindow(p->toggle_btn, collapsed ? SW_HIDE : SW_SHOW);
-    ShowWindow(p->detach_btn, collapsed ? SW_HIDE : SW_SHOW);
+        ShowWindow(p->collapse_btn, collapsed ? SW_HIDE : SW_SHOW);
+
     main_layout();
 }
 
@@ -718,10 +835,13 @@ static void pane_detach(Pane *p) {
     p->float_window = w;
     g_floated_pane  = p;
 
+    // Window title, so it appears in the taskbar and the title bar. Lower
+    // case to match the pane header: "OLAS - en-med" reads as a name, where
+    // "OLAS - EN-MED" reads as a label shouted at the user.
     wchar_t title[64];
-    wchar_t *wl = a2w(p->language.c_str());
+    const std::string &shown = p->tag.empty() ? p->language : p->tag;
+    wchar_t *wl = a2w(shown.c_str());
     if (wl) {
-        CharUpperW(wl);
         wsprintfW(title, L"OLAS \u2014 %s", wl);
         SetWindowTextW(w, title);
         free(wl);
@@ -774,6 +894,17 @@ static void pane_respawn(Pane *p) {
     if (g_collapsed_pane == p) g_collapsed_pane = nullptr;
     p->collapsed = false;
     pane_create_controls(p, GetModuleHandleW(nullptr));
+
+    // Fresh controls start with the expand button hidden and Collapse enabled,
+    // which is the right state for "nothing is collapsed". The OTHER pane may
+    // still carry the disabled Collapse and visible Expand left over from when
+    // this one was collapsed, so clear those too.
+    for (auto &pp : g_panes) {
+        if (pp.get() == p) continue;
+        if (pp->expand_btn)   ShowWindow(pp->expand_btn, SW_HIDE);
+        if (pp->collapse_btn) EnableWindow(pp->collapse_btn, TRUE);
+    }
+
     pane_rerender(p);
     main_layout();
     raise_toolbar_overlay();
@@ -791,23 +922,38 @@ static void pane_create_controls(Pane *p, HINSTANCE hInst) {
     p->label = CreateWindowExW(0, L"STATIC", L"",
                                WS_CHILD | WS_VISIBLE | SS_LEFT | SS_CENTERIMAGE,
                                0, 0, 0, 0, p->container, nullptr, hInst, nullptr);
-    {
-        wchar_t *wl = a2w(p->language.c_str());
-        if (wl) { CharUpperW(wl); SetWindowTextW(p->label, wl); free(wl); }
-    }
+    // Text comes from the one formatter, so the stopped marker cannot drift
+    // out of sync with the button state.
+    pane_sync_label(p);
     SendMessageW(p->label, WM_SETFONT, (WPARAM)g_font_label, TRUE);
 
     p->toggle_btn = create_button(p->container, ID_TOGGLE, L"\u23F9",
                                   BtnKind::Push, hInst, 0, 0, 0, 0);
     SendMessageW(p->toggle_btn, WM_SETFONT, (WPARAM)g_font_glyph, TRUE);
 
+    // With a single pane, Collapse and Decouple have nothing to act on:
+    // collapsing the only pane leaves an empty window, and decoupling it just
+    // moves the window. Both are hidden rather than removed, so the same
+    // control-creation path still works if a second pane is ever added back.
+    const bool multi = (g_single_mode_expected == 0);
+
     p->collapse_btn = create_button(p->container, ID_COLLAPSE, L"\u25BE",
                                     BtnKind::Push, hInst, 0, 0, 0, 0);
     SendMessageW(p->collapse_btn, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
+    if (!multi) ShowWindow(p->collapse_btn, SW_HIDE);
+
+    // Brings back the pane that is currently collapsed. Created hidden; shown
+    // only while the other pane is away, and then this pane is the only one on
+    // screen so the control has somewhere sensible to live.
+    p->expand_btn = create_button(p->container, ID_EXPAND, L"\u25B8",
+                                  BtnKind::Push, hInst, 0, 0, 0, 0);
+    SendMessageW(p->expand_btn, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
+    ShowWindow(p->expand_btn, SW_HIDE);
 
     p->detach_btn = create_button(p->container, ID_DECOUPLE, L"Decouple",
                                   BtnKind::Push, hInst, 0, 0, 0, 0);
     SendMessageW(p->detach_btn, WM_SETFONT, (WPARAM)g_font_ui, TRUE);
+    if (!multi) ShowWindow(p->detach_btn, SW_HIDE);
 
     p->edit = CreateWindowExW(
         WS_EX_CLIENTEDGE, MSFTEDIT_CLASSW, L"",
@@ -875,6 +1021,13 @@ static LRESULT CALLBACK pane_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 case ID_COLLAPSE:
                     pane_set_collapsed(p, !p->collapsed);
+                    return 0;
+                case ID_EXPAND:
+                    // Only ever shown while the other pane is collapsed, so
+                    // this expands that one. Guarded in case the state moved
+                    // on between the click and the message.
+                    if (g_collapsed_pane && g_collapsed_pane != p)
+                        pane_set_collapsed(g_collapsed_pane, false);
                     return 0;
             }
             break;
@@ -1043,6 +1196,157 @@ static void apply_theme(void) {
 
 // ---------------- options popup menu ----------------
 
+// Writes olas-languages.txt.
+//
+// One line per running pane, in pane order, and NO line for a pane set to
+// None. The reader builds one config per line, so omitting the line is what
+// makes single-model mode work: one pane, one config.
+static bool write_language_choice(const std::vector<std::string> &picks) {
+    // Beside the exe, the same place the app reads it. NOT the working
+    // directory: that mismatch is what made the external chooser appear to do
+    // nothing at all.
+    char exe[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::string dir(exe, n);
+    const size_t slash = dir.find_last_of("\\/");
+    dir = (slash == std::string::npos) ? std::string(".") : dir.substr(0, slash);
+    const std::string path = dir + "\\olas-languages.txt";
+
+    // Build the whole file in memory first, then write it in one go.
+    //
+    // Opening the real file with "w" truncates it immediately, so any failure
+    // below would leave a comments-only file behind -- which the app reads as
+    // "no model selected" and refuses to start on. Writing only once the
+    // content is known-good means a failure leaves the previous choice intact,
+    // which is far better than a file that bricks the next launch.
+    std::string content;
+    content += "# OLAS language choice - written by the app and by\n";
+    content += "# tools\\ChangeLanguage.ps1. One line per pane:\n";
+    content += "#   code|model folder|arch|nonlatin\n";
+
+    int written = 0;
+    for (size_t pane = 0; pane < picks.size(); ++pane) {
+        const std::string &folder = picks[pane];
+        if (folder.empty()) continue;      // "None": no line for this pane
+
+        const olas::InstalledModel *m = nullptr;
+        for (const auto &im : g_installed)
+            if (im.folder == folder) { m = &im; break; }
+        if (!m) {
+            // A selected folder that is not in the installed list. The menu
+            // only offers installed models, so this means the models changed
+            // underneath us (the chooser ran, or a folder was deleted) while
+            // the picker was open. Writing a file without this pane would
+            // silently drop it -- and if it was the only pane, the result is
+            // a file with no models in it, which the app refuses to start on
+            // with "No model is selected". Better to fail here, where the
+            // user can be told why, than to write a file that bricks the
+            // next launch.
+            std::fprintf(stderr,
+                         "model choice: '%s' is not installed; not written\n",
+                         folder.c_str());
+            return false;
+        }
+
+        // nonlatin flag: the engine decides this from the language code on
+        // its own, but the file records it so the two agree by inspection.
+        const bool nonlatin = (m->language == "ar" || m->language == "ja" ||
+                               m->language == "ko" || m->language == "zh" ||
+                               m->language == "uk");
+        char line[512];
+        std::snprintf(line, sizeof line, "%s|%s|%d|%d\n",
+                      m->language.c_str(), m->folder.c_str(), m->arch,
+                      nonlatin ? 1 : 0);
+        content += line;
+        ++written;
+    }
+
+    // Comments only: the app reads that as "no model selected" and refuses to
+    // start. Refuse here instead, leaving the old file untouched.
+    if (written == 0) {
+        std::fprintf(stderr, "model choice: nothing to write\n");
+        return false;
+    }
+
+    FILE *f = std::fopen(path.c_str(), "w");
+    if (!f) return false;
+    const size_t wrote = std::fwrite(content.data(), 1, content.size(), f);
+    std::fclose(f);
+    if (wrote != content.size()) {
+        std::fprintf(stderr, "model choice: short write\n");
+        return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Per-pane model choice
+// ---------------------------------------------------------------------------
+//
+// Writes olas-languages.txt - the same file tools\ChangeLanguage.ps1 writes -
+// so the in-app picker and the external chooser cannot disagree about what is
+// selected. The format is the one the app already reads:
+//
+//     <code>|<model folder>|<arch>|<nonlatin>
+//
+// Rules, enforced in apply_model_choice() below, because a bad file silently
+// starts the wrong thing:
+//   * both panes None is refused - there would be no models at all
+//   * a model already used by the other pane is refused, since it would run
+//     the same model twice on the same audio for no benefit
+//
+// The app cannot apply this live: the transcriber is built once at start-up.
+// The file is written and the user is told to restart.
+static bool write_language_choice(const std::vector<std::string> &picks);   // below
+
+static void apply_model_choice(int pane, const std::string &folder) {
+    if (pane < 0 || pane > 1) return;
+
+    std::vector<std::string> picks = g_current_pick;
+    if (picks.size() < 2) picks.resize(2);
+
+    // Setting pane N to the model pane N-1 already uses would double up.
+    const int other = 1 - pane;
+    if (!folder.empty() && picks[other] == folder) {
+        MessageBoxW(g_main_window,
+            L"That model is already used by the other pane.\n\n"
+            L"Pick a different one, or set the other pane to None.",
+            L"OLAS", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+
+    picks[pane] = folder;
+
+    if (picks[0].empty() && picks[1].empty()) {
+        MessageBoxW(g_main_window,
+            L"OLAS needs at least one model.\n\n"
+            L"Leave this pane as it is, or pick a model for the other one "
+            L"first.",
+            L"OLAS", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    if (!write_language_choice(picks)) {
+        MessageBoxW(g_main_window,
+            L"Could not save the model choice next to the program.\n\n"
+            L"Check the folder is writable.",
+            L"OLAS", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    g_current_pick = picks;
+    g_model_choice_changed = true;
+
+    const bool single = picks[0].empty() || picks[1].empty();
+    MessageBoxW(g_main_window,
+        single ? L"Model choice saved.\n\n"
+                 L"OLAS will run a single model after a restart."
+               : L"Model choice saved.\n\n"
+                 L"Restart OLAS to apply it.",
+        L"OLAS", MB_OK | MB_ICONINFORMATION);
+}
+
 static void show_options_menu(void) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -1092,20 +1396,62 @@ static void show_options_menu(void) {
                 IDM_THEME_DARK,  L"Dark");
     AppendMenuW(menu, MF_POPUP | MF_STRING, (UINT_PTR)theme_menu, L"Appearance");
 
-    // English model. Changing it needs a restart, so the choice is saved and
-    // the user is told to relaunch.
-    HMENU model_menu = CreatePopupMenu();
-    const olas::EnglishModel cur = olas::load_english_model();
-    AppendMenuW(model_menu, MF_STRING |
-                (cur == olas::EnglishModel::Medium ? MF_CHECKED : 0),
-                IDM_MODEL_MEDIUM,
-                L"Normal mode - Medium English   (3+1 cores)");
-    AppendMenuW(model_menu, MF_STRING |
-                (cur == olas::EnglishModel::Small ? MF_CHECKED : 0),
-                IDM_MODEL_SMALL,
-                L"Potato mode - Small English    (1+1 cores)");
-    AppendMenuW(menu, MF_POPUP | MF_STRING, (UINT_PTR)model_menu,
-                L"English model");
+    // Per-pane model picker.
+    //
+    // Only models already on disk are offered: adding a language is the
+    // external chooser's job (ChangeLanguage.cmd), which downloads. This menu
+    // switches between what is present, and "None" turns a pane off.
+    //
+    // Changing the selection needs a restart, because the transcriber is
+    // built once at start-up and tearing it down and rebuilding it live is a
+    // much larger change than it looks. The choice is written to
+    // olas-languages.txt - the same file the chooser writes - so the two
+    // mechanisms cannot disagree about what is selected.
+    //
+    // Only the panes that exist are offered. In single-model mode that is one
+    // menu, and its "None" entry is disabled: turning the only pane off would
+    // leave no model at all, which the app refuses to start with anyway.
+    const int panes_here = (int)g_panes.size();
+    for (int pane = 0; pane < panes_here; ++pane) {
+        HMENU sub = CreatePopupMenu();
+        const int base = (pane == 0) ? IDM_MODEL1_BASE : IDM_MODEL2_BASE;
+        const int none = (pane == 0) ? IDM_MODEL1_NONE : IDM_MODEL2_NONE;
+
+        for (size_t i = 0; i < g_installed.size(); ++i) {
+            wchar_t *w = a2w(g_installed[i].label.c_str());
+            if (!w) continue;
+            const bool checked =
+                (pane < (int)g_current_pick.size() &&
+                 g_current_pick[pane] == g_installed[i].folder);
+            AppendMenuW(sub, MF_STRING | (checked ? MF_CHECKED : 0),
+                        (UINT_PTR)(base + (int)i), w);
+            free(w);
+        }
+        if (g_installed.empty())
+            AppendMenuW(sub, MF_STRING | MF_GRAYED, 0,
+                        L"(no models downloaded)");
+
+        AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+        const bool neither =
+            (pane < (int)g_current_pick.size() && g_current_pick[pane].empty());
+        UINT none_flags = MF_STRING | (neither ? MF_CHECKED : 0);
+        if (panes_here < 2) none_flags |= MF_GRAYED;   // the only pane stays on
+        AppendMenuW(sub, none_flags, (UINT_PTR)none,
+                    L"None (single-model mode)");
+
+        // Name it for what it is when there is only one: "Pane 1 model"
+        // would imply a Pane 2 the user cannot see.
+        if (panes_here < 2) {
+            AppendMenuW(menu, MF_POPUP | MF_STRING, (UINT_PTR)sub, L"Model");
+        } else {
+            char label[64];
+            std::snprintf(label, sizeof label, "Pane %d model", pane + 1);
+            wchar_t *lw = a2w(label);
+            AppendMenuW(menu, MF_POPUP | MF_STRING, (UINT_PTR)sub,
+                        lw ? lw : L"Model");
+            if (lw) free(lw);
+        }
+    }
 
     HWND btn = g_toolbar_overlay ? GetDlgItem(g_toolbar_overlay, ID_OPTIONS) : nullptr;
     RECT br = {0};
@@ -1140,24 +1486,17 @@ static void show_options_menu(void) {
     } else if (cmd == IDM_THEME_LIGHT || cmd == IDM_THEME_DARK) {
         bool dark = (cmd == IDM_THEME_DARK);
         if (dark != g_dark_mode) { g_dark_mode = dark; apply_theme(); }
-    } else if (cmd == IDM_MODEL_MEDIUM || cmd == IDM_MODEL_SMALL) {
-        const olas::EnglishModel want = (cmd == IDM_MODEL_MEDIUM)
-                                            ? olas::EnglishModel::Medium
-                                            : olas::EnglishModel::Small;
-        if (want == olas::load_english_model()) return;   // no change
-        if (!olas::save_english_model(want)) {
-            MessageBoxW(g_main_window,
-                L"Could not save the model choice next to the program.",
-                L"OLAS", MB_OK | MB_ICONWARNING);
-            return;
-        }
-        MessageBoxW(g_main_window,
-            (want == olas::EnglishModel::Medium)
-                ? L"Normal mode saved (Medium English).\n\n"
-                  L"Restart OLAS 1.1 to apply the change."
-                : L"Potato mode saved (Small English).\n\n"
-                  L"Restart OLAS 1.1 to apply the change.",
-            L"OLAS 1.1", MB_OK | MB_ICONINFORMATION);
+    } else if (cmd == IDM_MODEL1_NONE || cmd == IDM_MODEL2_NONE) {
+        const int pane = (cmd == IDM_MODEL1_NONE) ? 0 : 1;
+        apply_model_choice(pane, std::string());
+    } else if (cmd >= IDM_MODEL1_BASE && cmd < IDM_MODEL1_BASE + 900) {
+        const int idx = cmd - IDM_MODEL1_BASE;
+        if (idx >= 0 && idx < (int)g_installed.size())
+            apply_model_choice(0, g_installed[idx].folder);
+    } else if (cmd >= IDM_MODEL2_BASE && cmd < IDM_MODEL2_BASE + 900) {
+        const int idx = cmd - IDM_MODEL2_BASE;
+        if (idx >= 0 && idx < (int)g_installed.size())
+            apply_model_choice(1, g_installed[idx].folder);
     }
 }
 
@@ -1203,24 +1542,37 @@ static void main_layout(void) {
         return;
     }
 
-    int total_w = r.right - pane_x0 - pad - (n_docked - 1) * gap;
-    if (total_w < D(100)) total_w = D(100);
+    // Width budget, based on the panes that will actually be shown. A
+    // collapsed pane takes no width and no gap, so counting it here would
+    // leave the survivor short of the space it should have.
+    int n_shown = 0;
+    for (auto &pp : g_panes) {
+        if (!pp->container || pp->float_window) continue;
+        if (pp.get() == g_collapsed_pane) continue;
+        ++n_shown;
+    }
+    if (n_shown == 0) n_shown = 1;
 
-    const int collapsed_w = D(160);
-    const bool any_collapsed = (g_collapsed_pane != nullptr) &&
-                               !g_collapsed_pane->float_window &&
-                               (n_docked > 1);
+    int total_w = r.right - pane_x0 - pad - (n_shown - 1) * gap;
+    // Floor is per-pane, not for the whole row: with a small window the old
+    // fixed D(100) here meant two panes could each be handed less than the
+    // minimum their own buttons need. D(80) per pane keeps the header usable.
+    if (total_w < D(80) * n_shown) total_w = D(80) * n_shown;
 
+    // A collapsed pane takes no width and no space. Its container is hidden,
+    // and moved off-screen as well so nothing can draw into the area the
+    // survivor now owns.
     int px = pane_x0;
     for (auto &pp : g_panes) {
         Pane *p = pp.get();
         if (!p->container || p->float_window) continue;
-        int w;
-        if (any_collapsed) {
-            w = (p == g_collapsed_pane) ? collapsed_w : (total_w - collapsed_w);
-        } else {
-            w = total_w / n_docked;
+
+        if (p == g_collapsed_pane) {
+            MoveWindow(p->container, -D(4000), pane_y, 0, 0, FALSE);
+            continue;
         }
+
+        const int w = total_w / n_shown;
         MoveWindow(p->container, px, pane_y, w, pane_h, TRUE);
         px += w + gap;
     }
@@ -1287,9 +1639,18 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
         case WM_GETMINMAXINFO: {
             MINMAXINFO *m = (MINMAXINFO *)lp;
-            // Big enough for two panes + toolbar + buttons without clipping.
-            m->ptMinTrackSize.x = D(900);
-            m->ptMinTrackSize.y = D(500);
+            // Minimum window size. This used to be 900x500, which on a
+            // 1366x768 laptop is most of the screen and cannot be shrunk past
+            // -- the user has to keep it large. The layout already handles
+            // narrow panes (the label clips, the transcript wraps), so the
+            // floor is set to what is needed for the toolbar buttons to stay
+            // reachable and the window borders to still be grabbable, not to
+            // what looks comfortable.
+            //
+            // 320x240 is smaller than any real use and still above the point
+            // where Windows itself refuses to track a resize.
+            m->ptMinTrackSize.x = D(320);
+            m->ptMinTrackSize.y = D(200);
             return 0;
         }
 
@@ -1317,23 +1678,25 @@ static LRESULT CALLBACK main_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                  * message from wide text.  Do not pass a char* to a %s in a
                  * wide format string: it is reinterpreted as UTF-16 and the
                  * dialog shows garbage. */
-                std::wstring msg = L"A newer version of OLAS is available.\n\n  ";
+                // Named `text`, not `msg`: `msg` is this function's WPARAM
+                // parameter and shadowing it is confusing (-Wshadow).
+                std::wstring text = L"A newer version of OLAS is available.\n\n  ";
                 if (!ua->name.empty()) {
                     wchar_t *n = a2w(ua->name.c_str());
-                    if (n) { msg += n; msg += L"  ("; free(n); }
+                    if (n) { text += n; text += L"  ("; free(n); }
                 }
                 wchar_t *tag = a2w(ua->tag.c_str());
-                if (tag) { msg += tag; free(tag); }
-                if (!ua->name.empty()) msg += L")";
+                if (tag) { text += tag; free(tag); }
+                if (!ua->name.empty()) text += L")";
 
-                msg += L"\n  Your build: ";
+                text += L"\n  Your build: ";
                 wchar_t *local = a2w(ua->local.c_str());
-                if (local) { msg += local; free(local); }
+                if (local) { text += local; free(local); }
 
-                msg += L"\n\nOpen the release page in your browser to "
-                       L"download it?";
+                text += L"\n\nOpen the release page in your browser to "
+                        L"download it?";
 
-                int r = MessageBoxW(g_main_window, msg.c_str(),
+                int r = MessageBoxW(g_main_window, text.c_str(),
                                     L"Update Available",
                                     MB_YESNO | MB_ICONINFORMATION);
                 if (r == IDYES && !ua->url.empty()) {
@@ -1397,8 +1760,19 @@ static void register_classes(HINSTANCE hInst) {
 
 // ---------------- public API ----------------
 
-int win32_ui_init(const std::vector<std::string> &languages) {
+int win32_ui_init(const std::vector<std::string> &languages,
+                  const std::vector<std::string> &tags) {
     load_richedit();
+
+    // Which models are on disk, for the Options > Pane N model menus. Scanned
+    // once here; the answer only changes if the user runs the external
+    // chooser, which needs a restart anyway.
+    g_installed = olas::scan_installed_models(olas::models_dir_beside_exe(),
+                                              olas::find_catalog_path());
+    std::fprintf(stderr, "installed models: %zu found\n", g_installed.size());
+    for (const auto &m : g_installed)
+        std::fprintf(stderr, "  %s  (%s, arch %d)\n",
+                     m.folder.c_str(), m.label.c_str(), m.arch);
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
 
@@ -1446,9 +1820,13 @@ int win32_ui_init(const std::vector<std::string> &languages) {
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
+    // Pane header: the model tag ("en-med"). Deliberately small and NOT bold:
+    // it is a label for the pane, not a heading, and at 11pt bold it competed
+    // with the transcript for attention. It sits next to the tool buttons, so
+    // it only has to be legible, not prominent.
     g_font_label = CreateFontW(
-        -MulDiv(11, (int)g_dpi, 72),
-        0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+        -MulDiv(8, (int)g_dpi, 72),
+        0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
         CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
@@ -1502,10 +1880,18 @@ int win32_ui_init(const std::vector<std::string> &languages) {
     // the UI. Transient problems are reported through the panes instead.
 
     /* Panes */
+    // Decided before the controls are built: pane_create_controls() hides the
+    // controls that need a second pane.
+    g_single_mode_expected = (languages.size() < 2) ? 1 : 0;
     for (size_t i = 0; i < languages.size(); ++i) {
         auto p = std::make_unique<Pane>();
         p->slot     = (int)i;
         p->language = languages[i];
+        // The header shows the model tag ("EN-MED") so it names the model,
+        // not just the language. `tags` may be shorter than `languages` or
+        // empty; fall back to the plain code.
+        p->tag = (i < tags.size() && !tags[i].empty()) ? tags[i]
+                                                       : languages[i];
         pane_create_controls(p.get(), hInst);
         g_panes.push_back(std::move(p));
     }
@@ -1555,11 +1941,66 @@ void win32_ui_post_status(const char *text) {
     if (text && *text) std::fprintf(stderr, "[olas] %s\n", text);
 }
 
+// The one place the pane's language label is formatted. Called at creation
+// and on every stop/start, so the marker cannot disagree with the button.
+static void pane_sync_label(Pane *p) {
+    if (!p || !p->label) return;
+
+    std::wstring w;
+    if (!p->enabled) w += L"\u23F8 ";        // pause glyph
+
+    // tag, not language: the header should say which model is running.
+    // Lower case ("en-med"), not upper: the tag is an identifier, and casing
+    // it up made it read like a heading. The rest of the quiet styling is in
+    // the font - see g_font_label.
+    const std::string &shown = p->tag.empty() ? p->language : p->tag;
+    wchar_t *wl = a2w(shown.c_str());
+    if (wl) { w += wl; free(wl); }
+
+    if (!p->enabled) w += L"  (stopped)";
+    SetWindowTextW(p->label, w.c_str());
+}
+
+// Which model each pane is set to, position-indexed, empty meaning off.
+//
+// `panes` is one entry per CONFIGURED pane, in order. A single-model run has
+// one entry, so g_current_pick becomes [model, ""] - the running model shows
+// under Pane 1 and Pane 2 shows None.
+//
+// That is a deliberate simplification: olas-languages.txt records only the
+// panes that exist, not which slot each was in, so on the next start there is
+// no memory of "the user had pane 1 off". A lone model is therefore always
+// presented as Pane 1. The behaviour is identical either way - one model,
+// one pane, full width - and treating it as a slot would need the file to
+// carry a pane index it has no use for.
+void win32_ui_set_current_models(const std::vector<std::string> &panes) {
+    g_current_pick.assign(2, std::string());
+    for (size_t i = 0; i < panes.size() && i < 2; ++i) {
+        // Store the leaf folder name ("english-stream-medium"), which is what
+        // the catalog rows and the written file both use.
+        const std::string &f = panes[i];
+        if (f.empty()) continue;              // pane off; already empty
+        const size_t sep = f.find_last_of("\\/");
+        g_current_pick[i] = (sep == std::string::npos) ? f : f.substr(sep + 1);
+    }
+}
+
+int win32_ui_model_choice_changed(void) {
+    return g_model_choice_changed ? 1 : 0;
+}
+
 void win32_ui_set_pane_enabled(int slot, int enabled) {
     if (slot < 0 || slot >= (int)g_panes.size()) return;
     Pane *p = g_panes[slot].get();
     p->enabled = enabled != 0;
+
+    // The button glyph alone was the only sign that a pane was stopped. On a
+    // full transcript it is easy to miss, and then it looks like OLAS has
+    // simply stopped transcribing. Show the state on the language label too,
+    // where the eye already is, so a stopped pane is obvious at a glance.
     button_set_text(p->toggle_btn, p->enabled ? L"\u23F9" : L"\u25B6");
+    pane_sync_label(p);
+    if (p->container) InvalidateRect(p->container, nullptr, TRUE);
 }
 
 void win32_ui_show_update_prompt(const char* tag, const char* name,

@@ -1,0 +1,50 @@
+# OLAS language catalog
+# ---------------------------------------------------------------------------
+# The single source of truth for which Moonshine models OLAS can offer, and
+# where each one lives.
+#
+# Verified against download.moonshine.ai, not copied from the documentation.
+# The documentation and the CDN disagree in places; where they do, the CDN
+# wins because that is what actually downloads. Two known disagreements:
+#
+#   * Japanese Small/Tiny *Streaming* is listed in the docs but does not
+#     exist on the CDN. Japanese is community-only here.
+#   * Korean and Ukrainian have no streaming checkpoint at all, so they are
+#     community-only too.
+#
+# Two layouts exist on the CDN and both are handled:
+#
+#   streaming   model/<spec>/<version>/<files>          version = quantized_26_08_24 etc.
+#   community   model/<spec>/quantized/<spec>/<files>   version = quantized (literal)
+#
+# Columns (tab separated):
+#   folder      directory name under models\; the name the user sees
+#   spec        the CDN path segment, e.g. tiny-streaming-ar or base-es
+#   layout      streaming | community
+#   version     the CDN folder: a quantized_* date, or "quantized"
+#   lang        ISO code passed to the app as -l
+#   kind        stream | community
+#   size        medium | small | base | tiny
+#   display     human label for the wizard
+#   nonlatin    1 if the script is not Latin (needs max_tokens_per_second=13)
+#
+#folder	spec	layout	version	lang	kind	size	display	nonlatin
+english-stream-medium	medium-streaming-en	streaming	quantized_26_08_21	en	stream	medium	English (Medium)	0
+english-stream-small	small-streaming-en	streaming	quantized_26_08_21	en	stream	small	English (Small)	0
+english-stream-tiny	tiny-streaming-en	streaming	quantized_26_08_21	en	stream	tiny	English (Tiny)	0
+spanish-stream-small	small-streaming-es	streaming	quantized_26_08_24	es	stream	small	Spanish (Small)	0
+spanish-stream-tiny	tiny-streaming-es	streaming	quantized_26_08_24	es	stream	tiny	Spanish (Tiny)	0
+german-stream-small	small-streaming-de	streaming	quantized_26_08_24	de	stream	small	German (Small)	0
+german-stream-tiny	tiny-streaming-de	streaming	quantized_26_08_24	de	stream	tiny	German (Tiny)	0
+arabic-stream-tiny	tiny-streaming-ar	streaming	quantized_26_08_24	ar	stream	tiny	Arabic (Tiny)	1
+mandarin-stream-tiny	tiny-streaming-zh	streaming	quantized_26_08_24	zh	stream	tiny	Mandarin (Tiny)	1
+tagalog-stream-tiny	tiny-streaming-tl	streaming	quantized_26_08_24	tl	stream	tiny	Tagalog (Tiny)	0
+vietnamese-stream-tiny	tiny-streaming-vi	streaming	quantized_26_08_24	vi	stream	tiny	Vietnamese (Tiny)	0
+spanish-community-base	base-es	community	quantized	es	community	base	Spanish (Community Base)	0
+arabic-community-base	base-ar	community	quantized	ar	community	base	Arabic (Community Base)	1
+japanese-community-base	base-ja	community	quantized	ja	community	base	Japanese (Community Base)	1
+japanese-community-tiny	tiny-ja	community	quantized	ja	community	tiny	Japanese (Community Tiny)	1
+mandarin-community-base	base-zh	community	quantized	zh	community	base	Mandarin (Community Base)	1
+korean-community-tiny	tiny-ko	community	quantized	ko	community	tiny	Korean (Community Tiny)	1
+ukrainian-community-base	base-uk	community	quantized	uk	community	base	Ukrainian (Community Base)	1
+vietnamese-community-base	base-vi	community	quantized	vi	community	base	Vietnamese (Community Base)	0

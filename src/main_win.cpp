@@ -18,7 +18,7 @@
 #include <vector>
 #include <avrt.h>
 #include "update_check.h"
-#include "model_choice.h"
+#include "model_catalog.h"
 
 #include "moonshine_engine.h"
 #include "transcript_sink.h"
@@ -43,7 +43,6 @@ static std::atomic<bool> g_running{true};
 
 // Chosen on first run, or read from the saved file. Unset means the user has
 // not been asked yet and the CLI did not specify an arch.
-static EnglishModel g_english_choice = EnglishModel::Unset;
 
 // ---------------- Win32 transcript sink ----------------
 
@@ -118,14 +117,214 @@ static std::vector<std::string> argv_to_utf8(int &argc_out) {
     return out;
 }
 
+// Default model folder for (language, architecture), used when the user has
+// not chosen languages with the chooser and did not pass -m.
+//
+// These names MUST match the folder column of tools\languages.tsv, which is
+// what the chooser downloads and what setup.ps1 / the dist target bundle. The
+// first cut of the multi-language work left this returning the old
+// small-streaming-<lang> style while the catalog had moved to
+// <language>-stream-<size>, so a default install looked for
+// models\small-streaming-es when the zip contained models\spanish-stream-small
+// and nothing loaded. Verified against the catalog by tests/dir_check.
+//
+// The language names are spelled out rather than derived, because the catalog
+// is not regular: English has medium/small/tiny, Spanish small/tiny, and the
+// community languages (ja, ko, uk) have base/tiny with no streaming model.
+static const char *lang_base_name(const std::string &lang) {
+    if (lang == "en") return "english";
+    if (lang == "es") return "spanish";
+    if (lang == "de") return "german";
+    if (lang == "ar") return "arabic";
+    if (lang == "zh") return "mandarin";
+    if (lang == "tl") return "tagalog";
+    if (lang == "vi") return "vietnamese";
+    if (lang == "ja") return "japanese";
+    if (lang == "ko") return "korean";
+    if (lang == "uk") return "ukrainian";
+    return nullptr;
+}
+
 static std::string default_model_dir(int arch, const std::string &lang) {
+    const char *base = lang_base_name(lang);
+    if (!base) return "models\\" + lang;   // unknown: let the loader report it
+
+    // Community (non-streaming) architectures are Tiny/Base and are named
+    // <language>-community-<size>. Streaming ones are <language>-stream-<size>.
     switch (arch) {
-        case ARCH_TINY_STREAMING:   return "models\\tiny-streaming-"   + lang;
-        case ARCH_SMALL_STREAMING:  return "models\\small-streaming-"  + lang;
-        case ARCH_MEDIUM_STREAMING: return "models\\medium-streaming-" + lang;
-        case ARCH_TINY:             return "models\\tiny-" + lang;
-        default:                    return "models\\base-" + lang;
+        case ARCH_TINY_STREAMING:
+            return "models\\" + std::string(base) + "-stream-tiny";
+        case ARCH_SMALL_STREAMING:
+            return "models\\" + std::string(base) + "-stream-small";
+        case ARCH_MEDIUM_STREAMING:
+            return "models\\" + std::string(base) + "-stream-medium";
+        case ARCH_TINY:
+            return "models\\" + std::string(base) + "-community-tiny";
+        default:
+            return "models\\" + std::string(base) + "-community-base";
     }
+}
+
+// ---------------------------------------------------------------------------
+// Language selection written by tools\ChangeLanguage.ps1
+// ---------------------------------------------------------------------------
+//
+// The chooser writes one line per language to olas-languages.txt beside the
+// executable:
+//
+//     <code>|<model folder>|<arch>|<nonlatin>
+//
+// e.g.  en|english-stream-medium|5|0
+//       ar|arabic-stream-tiny|2|1
+//
+// The model folder is a name from tools/languages.tsv, so it is the folder
+// under models\ that the chooser downloaded -- NOT the old
+// small-streaming-<lang> scheme. That is the whole point of the file: it
+// lets the model layout and the architecture be chosen per language at run
+// time, instead of being derived from the code alone.
+//
+// An explicit -l on the command line overrides this file, and a missing or
+// malformed file falls back to the built-in English + Spanish default. A
+// user who never runs the chooser sees no change at all.
+struct LanguagePick {
+    std::string code;
+    std::string model_dir;
+    int arch = 0;
+    bool non_latin = false;
+};
+
+static std::string exe_dir() {
+    char buf[MAX_PATH] = {0};
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return ".";
+    std::string p(buf, n);
+    const size_t slash = p.find_last_of("\\/");
+    return (slash == std::string::npos) ? std::string(".") : p.substr(0, slash);
+}
+
+// Turn "models\foo" into "<dir of the exe>\models\foo".
+//
+// Every file OLAS looks for lives beside the executable -- the models, the
+// language choice, the notes file, the log. Resolving them against the
+// *working directory* instead is what made running olas_win.exe directly
+// from build\ fail with "Failed to initialise Moonshine": the models were
+// looked for in build\models instead of the folder that actually has them.
+// OLAS.bat hides this because it does `cd /d "%~dp0"` before starting the
+// exe, so the working directory happened to be right.
+//
+// Absolute paths are returned, not relative ones, so nothing downstream can
+// reintroduce a dependency on where the process was started from.
+static std::string beside_exe(const std::string &rel) {
+    if (rel.empty()) return rel;
+    // Already absolute (a drive letter or a UNC path): leave it alone, so an
+    // explicit -m still wins.
+    if (rel.size() >= 2 && rel[1] == ':') return rel;
+    if (rel.size() >= 2 && (rel[0] == '\\' || rel[0] == '/')) return rel;
+    return exe_dir() + "\\" + rel;
+}
+
+static bool parse_int_str(const std::string &s, int &out) {
+    if (s.empty()) return false;
+    char *end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0') return false;
+    out = (int)v;
+    return true;
+}
+
+// Where olas-languages.txt is looked for, in order.
+//
+// The chooser (tools\ChangeLanguage.ps1) writes this file, and both it and
+// this app have to agree on where that is, or a language change silently
+// does nothing and OLAS falls back to the built-in English + Spanish.
+// That is exactly what happened: the chooser wrote to the repo root while
+// the app read beside the exe, so a normal `cmake --build` tree (exe in
+// build\, file written one level up) never saw the choice at all.
+//
+// Rather than pin one location and require every build layout to match, the
+// app looks in the places the file can legitimately be:
+//
+//   1. beside the executable  -- the release layout, and what the chooser
+//      uses when it runs next to the exe
+//   2. one directory up       -- a cmake build tree, where the exe is in
+//      build\ and the chooser (run from the repo root) writes to the root
+//
+// The first hit wins, so a release install can never be affected by a stray
+// file in a parent directory.
+static std::vector<std::string> language_choice_paths() {
+    const std::string exe = exe_dir();
+    std::vector<std::string> paths;
+    paths.push_back(exe + "\\olas-languages.txt");
+
+    // Parent of the exe dir. Only meaningful when there is a separator to
+    // drop; a relative "." gets no parent entry.
+    const size_t slash = exe.find_last_of("\\/");
+    if (slash != std::string::npos && slash > 0) {
+        const std::string parent = exe.substr(0, slash);
+        // Avoid a duplicate when exe_dir() collapsed to something odd.
+        if (parent != exe)
+            paths.push_back(parent + "\\olas-languages.txt");
+    }
+    return paths;
+}
+
+static std::vector<LanguagePick> load_language_choices() {
+    std::vector<LanguagePick> out;
+
+    FILE *f = nullptr;
+    std::string path;
+    for (const auto &candidate : language_choice_paths()) {
+        f = std::fopen(candidate.c_str(), "r");
+        if (f) { path = candidate; break; }
+    }
+    if (!f) return out;
+
+    std::fprintf(stderr, "languages: reading %s\n", path.c_str());
+
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        std::string s(line);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' ||
+                              s.back() == ' ' || s.back() == '\t'))
+            s.pop_back();
+        if (s.empty() || s[0] == '#') continue;
+
+        // split on '|'
+        std::vector<std::string> f4;
+        size_t start = 0;
+        for (size_t i = 0; i <= s.size(); ++i) {
+            if (i == s.size() || s[i] == '|') {
+                f4.push_back(s.substr(start, i - start));
+                start = i + 1;
+            }
+        }
+        if (f4.size() < 3) {
+            std::fprintf(stderr,
+                         "olas-languages.txt: ignoring malformed line: %s\n",
+                         s.c_str());
+            continue;
+        }
+
+        LanguagePick p;
+        p.code      = f4[0];
+        // The chooser writes a folder name from tools/languages.tsv. Resolve
+        // it beside the exe, the same as the default path, so the two agree
+        // about where models live.
+        p.model_dir = beside_exe("models\\" + f4[1]);
+        if (!parse_int_str(f4[2], p.arch)) {
+            std::fprintf(stderr,
+                         "olas-languages.txt: bad arch '%s' for %s; skipping\n",
+                         f4[2].c_str(), p.code.c_str());
+            continue;
+        }
+        p.non_latin = (f4.size() >= 4 && f4[3] == "1");
+        out.push_back(std::move(p));
+    }
+    std::fclose(f);
+
+    // The app runs at most two languages side by side.
+    if (out.size() > 2) out.resize(2);
+    return out;
 }
 
 static void usage(const char *prog) {
@@ -177,7 +376,15 @@ int main() {
 
     std::vector<std::string> languages, models, spelling_langs;
     std::vector<int>         arches;
+    // Resolve the default config beside the exe, like everything else.
+    // default_path() returns a bare "olas-win.conf", which would otherwise be
+    // looked up relative to the working directory and silently not found when
+    // the exe is started from somewhere other than its own folder (from
+    // build\, or from a shortcut with a different start-in directory).
+    // $OLAS_CONFIG, if set, is taken exactly as given.
     std::string config_path = OlasConfig::default_path();
+    if (!std::getenv("OLAS_CONFIG"))
+        config_path = beside_exe(config_path);
 
     for (int i = 1; i < argc; ++i) {
         const std::string &a = argv[i];
@@ -239,63 +446,89 @@ int main() {
         }
     }
 
+    // Language/model selection, in priority order:
+    //   1. -l on the command line (and -m / -a if given)
+    //   2. olas-languages.txt, written by the language chooser
+    //   3. the built-in English + Spanish default
+    //
+    // The chooser's file also carries the model folder and architecture, so
+    // when it is used those must not be re-derived from arch defaults below.
+    // A -l on the command line wins over the saved choice, by design. Say so:
+    // the file may name a different model, and without this it looks like the
+    // saved choice was ignored rather than overridden. This is what made
+    // OLAS.bat's old "-l en,es" so confusing -- the picker saved correctly and
+    // the app loaded English and Spanish every time anyway.
+    std::vector<LanguagePick> picks;
+    const bool from_file = languages.empty();
+    if (!from_file) {
+        std::fprintf(stderr,
+                     "languages: -l on the command line wins over "
+                     "olas-languages.txt, which is therefore ignored\n");
+    }
+    if (from_file) {
+        picks = load_language_choices();
+        if (!picks.empty()) {
+            for (const auto &p : picks) {
+                languages.push_back(p.code);
+                models.push_back(p.model_dir);
+                arches.push_back(p.arch);
+            }
+            std::fprintf(stderr, "languages from olas-languages.txt:\n");
+            for (const auto &p : picks)
+                std::fprintf(stderr, "  %s  %s  arch=%d%s\n",
+                             p.code.c_str(), p.model_dir.c_str(), p.arch,
+                             p.non_latin ? " (non-latin)" : "");
+        }
+    }
+
+    // A choice file that exists but names no model is a hard error, not a
+    // fall-back: the user explicitly asked for nothing, and quietly starting
+    // English + Spanish instead would hide the mistake. A MISSING file is
+    // different - that is a first run, and gets the default.
+    if (from_file && !picks.empty() && languages.empty()) {
+        MessageBoxW(nullptr,
+            L"No model is selected.\n\n"
+            L"Open Options and choose a model for at least one pane, or run "
+            L"ChangeLanguage.cmd to pick languages.",
+            L"OLAS", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
     if (languages.empty()) { languages.push_back("en"); languages.push_back("es"); }
 
     for (const auto &l : languages) {
         if (!is_supported_language(l)) {
             std::fprintf(stderr, "unsupported language: %s\n", l.c_str());
+            std::fprintf(stderr,
+                         "supported: en es de ar zh vi tl ja ko uk\n");
             return 1;
         }
     }
+    // One or two: one is single-model mode, which is a supported layout (the
+    // lone pane takes the full window). More than two is not.
     if (languages.size() > 2) {
         std::fprintf(stderr, "olas_win supports at most two languages\n");
         return 1;
     }
 
-    // English has two models. Ask once on first run and remember the answer;
-    // the Options menu can change it later, which needs a restart.
-    bool english_active = false;
-    for (const auto &l : languages) if (l == "en") english_active = true;
-
-    if (english_active && arches.empty()) {
-        EnglishModel choice = load_english_model();
-        if (choice == EnglishModel::Unset) {
-            const int r = MessageBoxW(nullptr,
-                L"Choose the ENGLISH model.\n\n"
-                L"  Normal mode - Medium Streaming (English)\n"
-                L"                Heavier, more accurate. Uses 3 cores for "
-                L"English and 1 for Spanish.\n\n"
-                L"  Potato mode - Small Streaming (English)\n"
-                L"                Ultralight: 1 core per language, 2 total.\n"
-                L"                Lower CPU, slightly less accurate.\n\n"
-                L"Spanish always uses Small Streaming.\n\n"
-                L"Use Normal mode (Medium English)?  "
-                L"No = Potato mode (Small English).",
-                L"OLAS 1.1 - choose the English model",
-                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1);
-            choice = (r == IDYES) ? EnglishModel::Medium
-                                  : EnglishModel::Small;
-            save_english_model(choice);
-            MessageBoxW(nullptr,
-                L"Model loaded. You can change it later from "
-                L"Options > English model.",
-                L"OLAS 1.1", MB_OK | MB_ICONINFORMATION);
-        }
-        g_english_choice = choice;
-        std::fprintf(stderr, "english model: %s (from %s)\n",
-                     english_model_name(choice), model_choice_path().c_str());
-    }
-
+    // Model per pane.
+    //
+    // There is no longer an "English model" prompt, and no Normal/Potato
+    // question: the model IS the choice, and the mode follows from it. The
+    // two used to be independent settings that could contradict each other
+    // ("Potato" with a Medium model loaded). See the core rules in
+    // resource_plan.cpp.
+    //
+    // Priority, unchanged:
+    //   1. -a on the command line, if given
+    //   2. olas-languages.txt, written by the chooser or by Options
+    //   3. the built-in default: Medium English + Small Spanish
     if (arches.empty()) {
-        // English uses the saved/asked-for choice, other languages fall back
-        // to Small Streaming; English is the only language with two models.
         for (size_t i = 0; i < languages.size(); ++i) {
-            if (languages[i] == "en" && g_english_choice != EnglishModel::Unset)
-                arches.push_back(english_model_arch(g_english_choice));
-            else if (languages[i] == "en")
-                arches.push_back(ARCH_MEDIUM_STREAMING);
-            else
-                arches.push_back(ARCH_SMALL_STREAMING);
+            // English has a Medium model and is the one language where the
+            // default is the heavier one; everything else ships Small.
+            arches.push_back(languages[i] == "en" ? ARCH_MEDIUM_STREAMING
+                                                   : ARCH_SMALL_STREAMING);
         }
     } else if (arches.size() == 1 && languages.size() > 1)
         arches.assign(languages.size(), arches.front());
@@ -306,7 +539,8 @@ int main() {
     if (models.empty()) {
         models.reserve(languages.size());
         for (size_t i = 0; i < languages.size(); ++i)
-            models.push_back(default_model_dir(arches[i], languages[i]));
+            models.push_back(beside_exe(default_model_dir(arches[i],
+                                                          languages[i])));
     } else if (models.size() == 1 && languages.size() > 1) {
         models.assign(languages.size(), models.front());
     } else if (models.size() != languages.size()) {
@@ -320,6 +554,9 @@ int main() {
         c.arch       = arches[i];
         c.spelling   = std::find(spelling_langs.begin(), spelling_langs.end(),
                                  languages[i]) != spelling_langs.end();
+        c.build_tag();     // "en-med", "ar-small", ...
+        std::fprintf(stderr, "language %zu: %s  model=%s  arch=%d\n",
+                     i, c.tag.c_str(), c.model_path.c_str(), c.arch);
         g_configs.push_back(std::move(c));
     }
 
@@ -336,7 +573,8 @@ int main() {
     }
 
     // Notes file: next to the exe (matches Linux behaviour).
-    g_notes = std::fopen(NOTES_FILE, "w");
+    std::string notes_path = exe_dir() + "\\" + NOTES_FILE;
+    g_notes = std::fopen(notes_path.c_str(), "w");
     if (!g_notes) {
         MessageBoxW(nullptr, L"Could not create the notes file.",
                     L"OLAS", MB_OK | MB_ICONERROR);
@@ -344,7 +582,8 @@ int main() {
     }
 
     if (g_verbose) {
-        g_verbose_log = std::fopen(VERBOSE_LOG_FILE, "w");
+        const std::string verbose_path = beside_exe(VERBOSE_LOG_FILE);
+        g_verbose_log = std::fopen(verbose_path.c_str(), "w");
         if (g_verbose_log) {
             std::fprintf(g_verbose_log, "OLAS verbose log\nlanguages:");
             for (auto &l : languages) std::fprintf(g_verbose_log, " %s", l.c_str());
@@ -368,17 +607,35 @@ int main() {
         MessageBoxW(nullptr,
             L"Could not initialize audio (miniaudio / WASAPI).",
             L"OLAS", MB_OK | MB_ICONERROR);
+        close_verbose_log();
         std::fclose(g_notes); return 1;
     }
     capture_set_chunk_samples(SAMPLE_RATE * g_capture_chunk_ms / 1000);
 
     // UI (owns the sink).
     Win32Sink sink;
-    if (!win32_ui_init(languages)) {
+    // Pane headers show the model tag ("en-med"), so build the list from the
+    // configs rather than the bare language codes.
+    std::vector<std::string> ui_tags;
+    ui_tags.reserve(g_configs.size());
+    for (const auto &c : g_configs) ui_tags.push_back(c.display_tag());
+
+    if (!win32_ui_init(languages, ui_tags)) {
         MessageBoxW(nullptr, L"Could not create the main window.",
                     L"OLAS", MB_OK | MB_ICONERROR);
         capture_uninit();
+        close_verbose_log();
         std::fclose(g_notes); return 1;
+    }
+
+    // Tell the UI which model each pane is running, so Options > Pane N model
+    // ticks the right entry. Taken from the configs, not from the request, so
+    // it reflects what was actually loaded.
+    {
+        std::vector<std::string> running;
+        running.reserve(g_configs.size());
+        for (const auto &c : g_configs) running.push_back(c.model_path);
+        win32_ui_set_current_models(running);
     }
     win32_ui_populate_devices(0);
 
@@ -395,6 +652,7 @@ int main() {
         MessageBoxA(nullptr, msg, "OLAS", MB_OK | MB_ICONERROR);
         win32_ui_shutdown();
         capture_uninit();
+        close_verbose_log();
         std::fclose(g_notes); return 1;
     }
 
@@ -457,7 +715,9 @@ int main() {
         }
     }
 
-    if (g_verbose_log) { std::fclose(g_verbose_log); g_verbose_log = nullptr; }
+    // Under the log's mutex: the detached update-check thread may still be
+    // writing to it. See close_verbose_log().
+    close_verbose_log();
     if (g_notes) { std::fclose(g_notes); g_notes = nullptr; }
 
     return 0;

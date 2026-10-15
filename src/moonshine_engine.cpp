@@ -145,9 +145,19 @@ static void print_error(const char *prefix, const char *detail) {
     std::fflush(stderr);
 }
 
+// Lock first, then check, then write.
+//
+// The check used to happen before taking the lock, and shutdown closes the
+// log outside it. That left a window where the pointer still looked valid,
+// shutdown then fclosed it, and this wrote to a closed FILE*. Reachable in
+// practice: the update-check thread is detached and can still be running
+// several seconds after start, so closing OLAS quickly hits exactly that
+// race. Taking the lock first means shutdown cannot close the file while a
+// write is in flight, and a closed log is observed as nullptr rather than as
+// a stale pointer.
 static void verbose_logf(const char *fmt, ...) {
-    if (!g_verbose || !g_verbose_log) return;
     std::lock_guard<std::mutex> lk(g_log_mutex);
+    if (!g_verbose || !g_verbose_log) return;
     va_list ap;
     va_start(ap, fmt);
     std::vfprintf(g_verbose_log, fmt, ap);
@@ -155,16 +165,39 @@ static void verbose_logf(const char *fmt, ...) {
     std::fflush(g_verbose_log);
 }
 
+// Closes the verbose log under the same mutex the writer takes, so an
+// in-flight write finishes first and a later one sees nullptr and returns.
+// Call instead of fclose(g_verbose_log) directly. See the header.
+void close_verbose_log() {
+    std::lock_guard<std::mutex> lk(g_log_mutex);
+    if (g_verbose_log) {
+        std::fclose(g_verbose_log);
+        g_verbose_log = nullptr;
+    }
+}
+
+
+
 // ---------- helpers ----------
 
 std::vector<std::string> split_csv(const std::string &s) {
     std::vector<std::string> out;
     std::string cur;
     for (char c : s) {
-        if (c == ',') { out.push_back(cur); cur.clear(); }
-        else cur.push_back(c);
+        if (c == ',') {
+            // trim whitespace
+            size_t start = cur.find_first_not_of(" \t");
+            size_t end = cur.find_last_not_of(" \t");
+            if (start != std::string::npos)
+                out.push_back(cur.substr(start, end - start + 1));
+            cur.clear();
+        } else cur.push_back(c);
     }
-    out.push_back(cur);
+    // trim last entry
+    size_t start = cur.find_first_not_of(" \t");
+    size_t end = cur.find_last_not_of(" \t");
+    if (start != std::string::npos)
+        out.push_back(cur.substr(start, end - start + 1));
     return out;
 }
 
@@ -198,16 +231,55 @@ bool valid_arch(int a) {
     return a >= ARCH_TINY && a <= ARCH_MEDIUM_STREAMING;
 }
 
-bool is_supported_language(const std::string &lang) {
-#ifdef OLAS_MOONSHINE_EXTENDED_LANGUAGES
+// Every language OLAS can be asked to run.
+//
+// This list mirrors tools/languages.tsv, which is the catalog the language
+// chooser offers and the model fetcher downloads from. It is checked in
+// here rather than read at runtime so that a language with no model on disk
+// is rejected immediately with a clear message instead of failing deep
+// inside the transcriber.
+//
+// The set is: every current streaming language Moonshine publishes, plus
+// the community-licensed non-streaming models that have no streaming
+// replacement. Streaming languages, from the CDN:
+//   en (medium/small/tiny), es (small/tiny), de (small/tiny),
+//   ar (tiny), zh (tiny), tl (tiny), vi (tiny)
+// Community non-streaming:
+//   es, ar, ja (base + tiny), zh, ko, uk, vi
+// Note Japanese and Korean/Ukrainian are community-only: the docs list a
+// Japanese streaming model but the CDN does not have one.
+//
+// Adding a language here is only half the job -- tools/languages.tsv must
+// list it too, or the chooser will not offer it.
+static const std::vector<std::string> &supported_languages() {
     static const std::vector<std::string> s = {
-        "en","es","ar","ja","ko","zh","vi","uk"
+        "en", "es", "de",                 // streaming + community
+        "ar", "zh", "vi",                 // streaming + community
+        "tl",                             // streaming only
+        "ja", "ko", "uk"                  // community only
     };
-#else
-    static const std::vector<std::string> s = { "en", "es" };
-#endif
+    return s;
+}
+
+bool is_supported_language(const std::string &lang) {
+    const auto &s = supported_languages();
     for (const auto &x : s) if (x == lang) return true;
     return false;
+}
+
+// True for languages written in a non-Latin script. Moonshine's
+// hallucination heuristic counts tokens per second of audio and cuts a
+// segment off when the count looks impossibly high; for non-Latin scripts
+// the tokenizer emits far more tokens per second of real speech, so the
+// default threshold truncates valid output mid-sentence. The Moonshine docs
+// call this out explicitly and recommend max_tokens_per_second = 13.0 for
+// these languages. Without this, Arabic output is chopped and looks like
+// the model is failing.
+//
+// Latin-script languages here: en, es, de, tl, vi. The rest are not.
+bool is_non_latin_language(const std::string &lang) {
+    return lang == "ar" || lang == "ja" || lang == "ko" ||
+           lang == "zh" || lang == "uk";
 }
 
 constexpr int MAX_KEYTERMS = 20;
@@ -448,15 +520,19 @@ private:
 
 class PrintListener : public moonshine::TranscriptEventListener {
 public:
+    // `language` is the code ("en"); `tag` is the code plus model size
+    // ("en-med") and is what the stamp shows. tag may be empty, in which case
+    // the code is used instead.
     PrintListener(FILE *notes, TranscriptSink *sink, std::string language,
-                  int slot_idx, std::chrono::system_clock::time_point session_start)
+                  std::string tag, int slot_idx,
+                  std::chrono::system_clock::time_point session_start)
         : notes_(notes), sink_(sink), language_(std::move(language)),
-          slot_idx_(slot_idx), session_start_(session_start) {}
+          tag_(std::move(tag)), slot_idx_(slot_idx),
+          session_start_(session_start) {}
 
     void set_stream_start(std::chrono::system_clock::time_point tp) {
         session_start_ = tp;
     }
-    void set_segment_start(double rel_time) { current_start_ = rel_time; }
     void add_paused_ms(int64_t ms) { paused_ms_.fetch_add(ms); }
 
     void emit_partial(const std::string &text, double rel_time = 0.0) {
@@ -480,9 +556,10 @@ public:
     void onLineTextChanged(const moonshine::LineTextChanged &e) override {
         verbose_logf("[%s] partial  text=\"%.80s\"\n",
                      language_.c_str(), e.line.text.c_str());
-        // Use the line's own start time: for streaming workers there is no
-        // per-segment VAD, so current_start_ (set by set_segment_start)
-        // stays 0 and partial stamps would all read 00:00:00.
+        // Use the line's own start time. There is no reliable per-segment
+        // clock here: for the streaming workers there is no VAD-derived
+        // segment time at all, so anything else would need one to be set
+        // externally first, and unset it reads 00:00:00 on every stamp.
         emit_partial(e.line.text, e.line.startTime);
     }
 
@@ -519,16 +596,25 @@ private:
         std::string pre;
         pre.reserve(32);
         pre += "["; pre += wall; pre += "] [";
-        pre += language_; pre += "] ";
+        // The model tag ("en-med"), not the bare language. With more than one
+        // model per language available, [en] alone does not say whether
+        // Medium or Small produced the line. Falls back to the plain code if
+        // no tag was supplied.
+        pre += display_tag();
+        pre += "] ";
         return { std::move(pre), text };
+    }
+
+    const std::string &display_tag() const {
+        return tag_.empty() ? language_ : tag_;
     }
 
     FILE                                *notes_;
     TranscriptSink                      *sink_;
     std::string                          language_;
+    std::string                          tag_;      // "en-med" etc.
     int                                  slot_idx_;
     std::chrono::system_clock::time_point session_start_;
-    double                               current_start_ = 0.0;
     std::atomic<int64_t>                 paused_ms_{0};
 };
 
@@ -539,10 +625,10 @@ public:
     StreamingWorker(const std::string &model_path, int arch,
                     std::chrono::system_clock::time_point session_start,
                     FILE *notes, TranscriptSink *sink,
-                    const std::string &language, int slot_idx,
-                    bool spelling)
+                    const std::string &language, const std::string &tag,
+                    int slot_idx, bool spelling)
         : listener_(std::make_unique<PrintListener>(
-              notes, sink, language, slot_idx, session_start)),
+              notes, sink, language, tag, slot_idx, session_start)),
           spelling_(spelling) {
         // 0.6: parameters now come from olas-win.conf, defaulting to
         // Moonshine's documented values rather than the 0.5 tuning
@@ -562,6 +648,13 @@ public:
             {"vad_max_segment_duration", maxseg_s},
             {"vad_threshold",            vad_s},
         };
+
+        // Non-Latin scripts emit far more tokens per second of speech, and
+        // Moonshine's repetition heuristic reads that as a hallucination and
+        // cuts the segment. Raise the ceiling for those languages or Arabic
+        // output is truncated mid-sentence. See is_non_latin_language().
+        if (is_non_latin_language(language))
+            opts.emplace_back("max_tokens_per_second", "13.0");
 
         // The SDK validates option keys against a strict whitelist; only
         // the documented keys survive. Keyterms are load-time only.
@@ -639,13 +732,13 @@ public:
                        std::chrono::system_clock::time_point session_start,
                        FILE *notes, TranscriptSink *sink,
                        double silence_rms,
-                       const std::string &language, int slot_idx,
-                       bool spelling)
+                       const std::string &language, const std::string &tag,
+                       int slot_idx, bool spelling, SlotCounters *counters)
         : listener_(std::make_unique<PrintListener>(
-              notes, sink, language, slot_idx, session_start)),
+              notes, sink, language, tag, slot_idx, session_start)),
           vad_(std::make_unique<StatefulVad>(
               silence_rms, VAD_HANGOVER_MS, VAD_PREROLL_MS, MAX_SEGMENT_MS)),
-          spelling_(spelling) {
+          spelling_(spelling), counters_(counters) {
         const moonshine::ModelArch ma =
             (arch == ARCH_TINY) ? moonshine::ModelArch::TINY
                                 : moonshine::ModelArch::BASE;
@@ -653,6 +746,8 @@ public:
             {"return_audio_data", "false"},
             {"vad_threshold",     "0.55"},
         };
+        if (is_non_latin_language(language))
+            opts.emplace_back("max_tokens_per_second", "13.0");
         if (spelling_) {
             opts.emplace_back("spelling_model_path",
                               model_path + "/spelling_cnn.ort");
@@ -687,6 +782,7 @@ public:
 
             StatefulVad::Segment seg;
             if (vad_->feed(frame.data(), VAD_FRAME_SAMPLES, frame_start, seg)) {
+                if (counters_) ++counters_->final_jobs_posted;
                 inference_->post_final(std::move(seg.audio), seg.start_sample);
                 last_partial_at_ = 0;
                 continue;
@@ -717,8 +813,17 @@ public:
 
     void flush() {
         StatefulVad::Segment seg;
-        if (vad_->flush(seg))
+        // The braces matter. Without them the `if` guards only the counter,
+        // and post_final runs even when vad_->flush() returned false -- which
+        // is the common case (nothing in speech at shutdown). That posts an
+        // empty job carrying a stale start_sample, and makes
+        // final_jobs_posted disagree with what was actually queued.
+        // transcribe() no-ops on empty audio so it is not a crash, but the
+        // counter is reported in --stats and must mean what it says.
+        if (vad_->flush(seg)) {
+            if (counters_) ++counters_->final_jobs_posted;
             inference_->post_final(std::move(seg.audio), seg.start_sample);
+        }
         inference_->drain();
     }
 
@@ -754,6 +859,7 @@ private:
         void drain() {
             std::unique_lock<std::mutex> lk(m_);
             cv_.wait(lk, [this] { return pending_finals_ == 0; });
+            pending_finals_ = 0;
         }
 
     private:
@@ -798,7 +904,6 @@ private:
                 fb[i] = static_cast<float>(w.audio[i]) / 32768.0f;
 
             const double rel = (double)w.start_sample / SAMPLE_RATE;
-            l_->set_segment_start(rel);
             const auto t0 = std::chrono::steady_clock::now();
             try {
                 uint32_t flags = spelling_ ? MOONSHINE_FLAG_SPELLING_MODE : 0u;
@@ -854,6 +959,10 @@ private:
     uint64_t                                last_partial_at_ = 0;
     std::vector<int16_t>                    pcm_rem_;
     bool                                    spelling_ = false;
+
+    // Owned by the Slot, and read there for --stats. Nullable so the worker
+    // is still usable without one (a harness that does not report stats).
+    SlotCounters                           *counters_ = nullptr;
 };
 
 // ===========================================================================
@@ -916,15 +1025,19 @@ struct Engine::Impl {
           silence_rms(rms), session_start(ss) {}
 
     void start_slot(Slot &s, int idx) {
+        // display_tag() is "en-med" (or the bare code if no tag was built).
+        // Used for the per-line stamp and the pane header so both name the
+        // model, not just the language.
+        const std::string tag = s.config.display_tag();
         if (is_streaming_arch(s.config.arch)) {
             s.stream = std::make_unique<StreamingWorker>(
                 s.config.model_path, s.config.arch, session_start,
-                notes, sink, s.config.language, idx, s.config.spelling);
+                notes, sink, s.config.language, tag, idx, s.config.spelling);
         } else {
             s.offline = std::make_unique<NonStreamingWorker>(
                 s.config.model_path, s.config.arch, session_start,
-                notes, sink, silence_rms, s.config.language, idx,
-                s.config.spelling);
+                notes, sink, silence_rms, s.config.language, tag, idx,
+                s.config.spelling, &s.counters);
         }
     }
 

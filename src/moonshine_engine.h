@@ -99,14 +99,58 @@ constexpr const char *NOTES_FILE    = "olas-moonshine-notes.txt";
 constexpr const char *VERBOSE_LOG_FILE = "olas-debug.log";
 
 struct LanguageConfig {
-    std::string language;
+    std::string language;      // "en", "ar", ...
     std::string model_path;
     int         arch = ARCH_SMALL_STREAMING;
     bool        spelling = false;
+
+    // Short tag for this language AND model, e.g. "en-med", "ar-small".
+    //
+    // The plain language code is not enough once more than one model per
+    // language can be loaded: a transcript line saying [en] does not say
+    // whether Medium or Small produced it, and the two differ in accuracy.
+    // Built from the language plus the architecture size, and used for both
+    // the per-line stamp and the pane header, so the header and the lines
+    // under it always agree.
+    //
+    // Empty when unset; callers fall back to `language` so a config built
+    // without a tag still prints something sensible.
+    std::string tag;
+
+    // Size word for `tag`: "med", "small", "tiny", "base".
+    static const char *size_word(int arch) {
+        switch (arch) {
+            case ARCH_MEDIUM_STREAMING: return "med";
+            case ARCH_SMALL_STREAMING:  return "small";
+            case ARCH_TINY_STREAMING:   return "tiny";
+            case ARCH_BASE:             return "base";
+            case ARCH_TINY:             return "tiny";
+            default:                    return "small";
+        }
+    }
+
+    // "en" + arch -> "en-med".
+    void build_tag() {
+        tag = language;
+        tag += '-';
+        tag += size_word(arch);
+    }
+    const std::string &display_tag() const {
+        return tag.empty() ? language : tag;
+    }
 };
 
 inline bool  g_verbose     = false;
 inline FILE *g_verbose_log = nullptr;
+
+/* Close the verbose log, safely. Use this instead of fclose(g_verbose_log).
+ *
+ * The update check runs on a detached thread that can still be writing to the
+ * log several seconds after start-up, so closing the file directly while it
+ * runs is a use-after-free. This takes the same mutex the writer takes, so an
+ * in-flight write finishes first and any later write observes a null pointer
+ * and does nothing. Safe to call when the log was never opened. */
+void close_verbose_log();
 
 /* Runtime tuning, loaded from olas-win.conf. Defaults are Moonshine's
  * documented values. See olas-win.conf for documented keys.
@@ -151,6 +195,12 @@ struct SlotCounters {
 bool is_streaming_arch(int a);
 bool valid_arch(int a);
 bool is_supported_language(const std::string &lang);
+
+// True for languages in a non-Latin script (Arabic, Japanese, Korean, ...).
+// These need max_tokens_per_second raised when the transcriber is created,
+// or Moonshine's repetition heuristic truncates valid output. See the
+// definition for the full explanation.
+bool is_non_latin_language(const std::string &lang);
 std::vector<std::string> split_csv(const std::string &s);
 bool parse_int(const char *s, int &out);
 bool parse_double(const char *s, double &out);

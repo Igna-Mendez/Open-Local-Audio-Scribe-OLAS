@@ -14,7 +14,8 @@ namespace olas {
 namespace {
 
 // Mirrors the ARCH_* constants in moonshine_engine.h.
-constexpr int ARCH_SMALL_STREAMING = 4;
+constexpr int ARCH_SMALL_STREAMING  = 4;
+constexpr int ARCH_MEDIUM_STREAMING = 5;
 
 // Total cores the process may use, by machine size. An affinity budget, not
 // a thread count: ONNX Runtime sizes its own pool from the cores it can see.
@@ -25,34 +26,58 @@ int total_affinity_cores(int logical_cores) {
     return 4;
 }
 
-// Split the budget so the pools do not contend.
-//   one model                  -> all of it
-//   every model Small or less  -> one core each (Small runs well single
-//                                 threaded; the pair stays light)
-//   mixed                      -> one each, remainder to the heaviest arch
-void split_cores(int total, const std::vector<int> &archs,
-                 std::vector<int> &out) {
+// The fixed core budget for a model set, independent of machine size.
+//
+// These are product rules, not measurements: the numbers are chosen so the
+// split is predictable and matches what the modes promise. Kept in one place
+// so the rule and its documentation cannot drift.
+//
+//   1 Small            1        a lone light model stays light
+//   2 Small            1 + 1    "Potato": lightest, one core each
+//   1 Medium           3        a lone heavy model; 3 is ample
+//   Medium + Small     3 + 1    medium gets the remainder, small one core
+//   2 Medium           2 + 2    even split; the budget is 4
+//
+// Anything else falls back to one core each, which is what the old
+// all-light rule did.
+constexpr int HEAVY_CORES = 3;
+
+std::vector<int> product_core_split(const std::vector<int> &archs) {
+    std::vector<int> out(archs.size(), 1);
     const int n = (int)archs.size();
-    out.assign((size_t)n, 0);
-    if (n <= 0) return;
 
-    if (n == 1) { out[0] = total; return; }
+    // "Heavy" means more parameters than Small Streaming (123M), i.e. only
+    // Medium Streaming (245M). The ARCH_* constants are enum ordinals, NOT a
+    // size ranking: ARCH_BASE is 1 and ARCH_SMALL_STREAMING is 4, but Base is
+    // 58M params against Small's 123M, so Base is the lighter model. Compare
+    // against ARCH_MEDIUM_STREAMING directly rather than using the ordinal
+    // ordering, which is how this gets written wrong.
+    auto is_heavy = [](int a) { return a == ARCH_MEDIUM_STREAMING; };
 
-    bool all_light = true;
-    for (int a : archs) if (a > ARCH_SMALL_STREAMING) all_light = false;
+    int heavy = 0;
+    for (int a : archs) if (is_heavy(a)) ++heavy;
 
-    if (all_light || total <= 1) {
-        for (int i = 0; i < n; ++i) out[i] = 1;
-        return;
+    if (n == 1) {
+        out[0] = is_heavy(archs[0]) ? HEAVY_CORES : 1;
+        return out;
     }
-
-    int heaviest = 0;
-    for (int i = 1; i < n; ++i)
-        if (archs[i] > archs[heaviest]) heaviest = i;
-
-    for (int i = 0; i < n; ++i) out[i] = 1;
-    out[heaviest] += total - n;
+    if (n == 2) {
+        if (heavy == 0) { out[0] = out[1] = 1; return out; }   // 1 + 1
+        if (heavy == 2) { out[0] = out[1] = 2; return out; }   // 2 + 2
+        // exactly one heavy: it gets HEAVY_CORES, the light one gets 1.
+        out[0] = is_heavy(archs[0]) ? HEAVY_CORES : 1;
+        out[1] = is_heavy(archs[1]) ? HEAVY_CORES : 1;
+        return out;
+    }
+    // More than two models is not a supported configuration; one each is the
+    // safest answer and keeps the totals bounded.
+    return out;
 }
+
+// (The old arch-driven split_cores() was removed: the split is now the fixed
+// product rule in product_core_split(), capped by the machine budget in
+// plan_resources(). Keeping both would mean two sources of truth for how
+// many cores each model gets.)
 
 int logical_cpu_count() {
     SYSTEM_INFO si{};
@@ -107,13 +132,32 @@ ResourcePlan plan_resources(int models,
 
     const int logical = logical_cpu_count();
     p.force_single_thread = (force_threads >= 1);
-    p.total_cores = total_affinity_cores(logical);
 
-    // All-Small: keep the whole process to one core per model.
-    bool all_light = !archs.empty();
-    for (int a : archs) if (a > ARCH_SMALL_STREAMING) all_light = false;
-    if (all_light && p.models > 1)
-        p.total_cores = std::min(p.total_cores, p.models);
+    // The split is a product rule, not a machine-size calculation. See
+    // product_core_split() for the table. The machine-size budget only caps
+    // it afterwards, so a 2-core laptop running Medium + Small asks for 3 + 1
+    // and is then held to what the machine actually has.
+    p.model_cores = product_core_split(archs);
+
+    int want = 0;
+    for (int c : p.model_cores) want += c;
+    const int budget = total_affinity_cores(logical);
+    if (want > budget) {
+        // Not enough cores for the ideal split. Give one to each model first
+        // (every model must be able to run), then hand the rest out in the
+        // order the table lists them, so the heavier model keeps priority.
+        for (size_t i = 0; i < p.model_cores.size(); ++i) p.model_cores[i] = 1;
+        int left = budget - (int)p.model_cores.size();
+        for (size_t i = 0; i < p.model_cores.size() && left > 0; ++i) {
+            // hand out the remainder to the heaviest first
+            if (archs[i] > ARCH_SMALL_STREAMING) { ++p.model_cores[i]; --left; }
+        }
+        for (size_t i = 0; i < p.model_cores.size() && left > 0; ++i) {
+            ++p.model_cores[i]; --left;
+        }
+    }
+    p.total_cores = 0;
+    for (int c : p.model_cores) p.total_cores += c;
 
     if (force_cores == 0) {
         p.pin_affinity = false;
@@ -121,9 +165,6 @@ ResourcePlan plan_resources(int models,
     } else if (force_cores > 0) {
         p.total_cores = std::min(force_cores, logical);
     }
-
-    if (p.pin_affinity && p.total_cores > 0)
-        split_cores(p.total_cores, archs, p.model_cores);
 
     std::ostringstream os;
     os << logical << " logical cores; " << p.models << " model(s); "

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(OLAS VERSION 1.1.1 LANGUAGES C CXX)
+project(OLAS VERSION 1.6.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -278,20 +278,35 @@ add_executable(olas_win WIN32
     src/win32_ui.cpp
     src/moonshine_engine.cpp
     src/resource_plan.cpp
-    src/model_choice.cpp
     src/miniaudio_impl.c
     src/update_check.cpp
+    src/model_catalog.cpp
 )
 
 # Application icon. The .rc attaches OLAS.ico to the executable so Explorer,
-# the taskbar and alt-tab show it. CMake compiles .rc automatically on MSVC;
-# with MinGW the resource compiler has to be told which one to use.
+# the taskbar and alt-tab show it.
+#
+# The .rc refers to the icon by a bare relative name -- `MAINICON ICON
+# "OLAS.ico"` -- and OLAS.ico lives at the repo root, NOT in src\. So the
+# resource compiler must be told where to look, or it fails with
+# "error RC2135: file not found: OLAS.ico".
+#
+# This used to add that path via CMAKE_RC_FLAGS, but only inside
+# `if(NOT MSVC)`. CMAKE_RC_FLAGS is the MinGW/windres path; MSVC's rc.exe is
+# driven by CMake through a different mechanism and never saw it, so the MSVC
+# build -- the one that actually ships -- could not find the icon at all.
+#
+# The fix is the per-source-file INCLUDE_DIRECTORIES property (CMake 3.11+),
+# which is the documented way to add search paths for one specific source.
+# It is handled for whatever compiler consumes the file, so MSVC and MinGW
+# both get the repo root on their include path for OLAS.rc.
 if(WIN32)
     target_sources(olas_win PRIVATE src/OLAS.rc)
+    set_property(SOURCE src/OLAS.rc PROPERTY INCLUDE_DIRECTORIES
+        "${CMAKE_SOURCE_DIR};${CMAKE_SOURCE_DIR}/src")
     if(NOT MSVC)
         enable_language(RC)
         set(CMAKE_RC_COMPILER_INIT windres)
-        set(CMAKE_RC_FLAGS "-I${CMAKE_SOURCE_DIR}/src -I${CMAKE_SOURCE_DIR}")
     endif()
 endif()
 
@@ -372,6 +387,52 @@ if(WIN32)
         COMMENT "Copying onnxruntime.dll next to olas_win.exe"
         VERBATIM
     )
+
+    # Make the build tree runnable in place by pointing a `models` directory
+    # next to the exe at the models the repo already has.
+    #
+    # The app looks for its models beside the executable, which is correct
+    # for a release and means running build\olas_win.exe directly should just
+    # work. In a source tree the models are fetched into the repo root by
+    # setup.ps1 (because the `dist` target bundles ${CMAKE_SOURCE_DIR}/models
+    # for the release zip), so without this the exe in build\ finds nothing
+    # and reports "Failed to initialise Moonshine".
+    #
+    # A directory junction is used rather than a copy: the models are ~500 MB
+    # when all three release defaults are present, and copying them into the
+    # build tree on every build would be slow and would double the disk use.
+    # cmd's mklink /J creates a junction without needing administrator rights,
+    # unlike a symbolic link. Existing paths are left alone, so a real models
+    # directory placed by hand is never replaced.
+    #
+    # Delegated to a CMake script (cmake/link-models.cmake) run at build
+    # time, rather than inlining the command here.
+    #
+    # Two things went wrong when it was inlined, both of which the script
+    # avoids:
+    #
+    #   * cmd.exe does not accept forward slashes in a path. The command was
+    #     handed CMake-style paths (`C:/Olas-Win/models`), so cmd read
+    #     `/Olas-Win` as a switch and aborted the whole build with
+    #     `Invalid switch - "Olas-Win"`. The script receives the paths as
+    #     CMake expressions and converts them itself.
+    #
+    #   * `$<TARGET_FILE_DIR:olas_win>` expands to forward slashes too, so
+    #     converting only the source path would have fixed half the problem.
+    #     The script converts both.
+    #
+    # A junction (mklink /J) rather than a symbolic link, because junctions do
+    # not need Administrator rights or Developer Mode.
+    if(EXISTS "${CMAKE_SOURCE_DIR}/models")
+        add_custom_command(TARGET olas_win POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                -DOLAS_MODELS_SRC=${CMAKE_SOURCE_DIR}/models
+                -DOLAS_MODELS_DST=$<TARGET_FILE_DIR:olas_win>/models
+                -P ${CMAKE_SOURCE_DIR}/cmake/link-models.cmake
+            COMMENT "Linking models next to olas_win.exe"
+            VERBATIM
+        )
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -416,6 +477,26 @@ add_custom_target(dist
     # user can edit or delete.
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${CMAKE_SOURCE_DIR}/olas-win.conf" "${DIST_DIR}/olas-win.conf"
+    #
+    # Language chooser. This HAS to ship: changing languages is one of the
+    # main things the app does, and the chooser is the only way an ordinary
+    # user can reach it. Without these three files the release would offer
+    # ten languages and provide no way to select one -- the .cmd is what the
+    # user double-clicks, the .ps1 is what it runs, and languages.tsv is the
+    # catalog both it and the fetcher read. They are PS1/TSV text files, so
+    # they add a few KB, not a directory of binaries.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/ChangeLanguage.cmd" "${DIST_DIR}/ChangeLanguage.cmd"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${DIST_DIR}/tools"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/tools/ChangeLanguage.ps1" "${DIST_DIR}/tools/ChangeLanguage.ps1"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/tools/languages.tsv" "${DIST_DIR}/tools/languages.tsv"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/tools/fetch-streaming-models.ps1" "${DIST_DIR}/tools/fetch-streaming-models.ps1"
+    # Release notes for every version, so the zip is self-describing.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/CHANGELOG.md" "${DIST_DIR}/CHANGELOG.md"
     DEPENDS olas_win
     COMMENT "Packaging OLAS-win64 distribution folder into ${DIST_DIR}"
     VERBATIM
