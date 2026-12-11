@@ -1,0 +1,90 @@
+# ---------------------------------------------------------------------------
+# Build products
+# ---------------------------------------------------------------------------
+*.o
+*.obj
+*.a
+*.lib
+*.exe
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.exp
+*.res
+*.tlog
+
+# Linux / macOS binaries (no extension)
+olas2
+olas2-gtk
+olas2c
+tests/test_pipeline
+.build-config
+
+# ---------------------------------------------------------------------------
+# CMake / Ninja build trees
+#
+# windows/build/ is the one that actually appears in practice: cmake -B build
+# run from windows/ creates it, and it lands inside the source tree rather
+# than beside it. Everything listed below is generated and must never be
+# committed.
+# ---------------------------------------------------------------------------
+windows/build/
+build/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+cmake_install.cmake
+CTestTestfile.cmake
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+Makefile.cmake
+
+# ---------------------------------------------------------------------------
+# Per-platform leftovers
+# ---------------------------------------------------------------------------
+macos/.objc-*.o
+*.manifest.tmp
+windows/olas2.manifest
+
+# ---------------------------------------------------------------------------
+# Downloaded models — hundreds of MB, fetched by fetch-models.*
+# ---------------------------------------------------------------------------
+models/
+*.gguf
+*.bin
+
+# ---------------------------------------------------------------------------
+# Vendored whisper.cpp — cloned by `make whisper-deps` / -DOLAS2_FETCH_DEPS=ON
+# ---------------------------------------------------------------------------
+tools/whisper.cpp/
+
+# ---------------------------------------------------------------------------
+# Runtime output
+# ---------------------------------------------------------------------------
+olas2-transcript.txt
+olas2.conf.local
+*.log
+
+# ---------------------------------------------------------------------------
+# Editors / OS
+# ---------------------------------------------------------------------------
+.DS_Store
+Thumbs.db
+desktop.ini
+*.dSYM
+.vscode/
+.idea/
+*.swp
+*~
+
+# ---------------------------------------------------------------------------
+# Patch leftovers
+# ---------------------------------------------------------------------------
+*.orig
+*.rej
+*.bak

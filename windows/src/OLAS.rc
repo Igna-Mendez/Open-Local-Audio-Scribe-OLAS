@@ -1,0 +1,29 @@
+// OLAS.rc — Windows resource script.
+//
+// The icon only. The MANIFEST is deliberately NOT here.
+//
+// Why: CMake drives the MSVC link through vs_link_exe, which passes
+// /MANIFEST:EMBED,ID=1 and runs mt.exe over the .manifest it generates. If
+// this .rc also declares `1 RT_MANIFEST "..."`, cvtres.exe sees two MANIFEST
+// resources with id 1 and aborts:
+//
+//     CVTRES : fatal error CVT1100: duplicate resource.  type:MANIFEST, name:1
+//     LINK   : fatal error LNK1123: failure during conversion to COFF
+//
+// So exactly one side supplies it, and it has to be the linker — that is the
+// side CMake controls. The dependency that matters (Common Controls 6.0) is
+// attached there with the CMake-only property VS_GLOBAL_ApplicationManifest,
+// which sets AdditionalManifestFiles. See OLAS.manifest for why it matters at
+// all, and windows/CMakeLists.txt for the wiring.
+//
+// MAINICON is a conventional name for the lowest-numbered icon resource; the
+// loader picks it automatically for the application icon without any Win32
+// call.
+
+#include <windows.h>
+
+// Relative to this file's directory (windows/src), so this is windows/OLAS.ico.
+// A bare "OLAS.ico" only resolved when the compiler happened to have windows/
+// on its include path, which is the kind of incidental success that breaks on
+// a different toolchain.
+MAINICON ICON "../OLAS.ico"
